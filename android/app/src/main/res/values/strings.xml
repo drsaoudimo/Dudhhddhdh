@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Chronos Prime Lab</string>
+    <string name="title_activity_main">Chronos Prime Lab</string>
+    <string name="package_name">com.chronos.primefactorlab</string>
+    <string name="custom_url_scheme">com.chronos.primefactorlab</string>
+</resources>

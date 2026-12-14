@@ -97,6 +97,29 @@ export const seedGlobalFactorCache = () => {
 
 seedGlobalFactorCache();
 
+/**
+ * Shared small-prime table used by trial division and Pollard p-1. Building it
+ * once avoids repeatedly testing every integer for primality in each factor
+ * extraction (which used to redo roughly 12,000 trial checks per input).
+ */
+const buildPrimeTable = (limit: number): number[] => {
+  const composite = new Uint8Array(limit + 1);
+  const primes: number[] = [];
+  for (let candidate = 2; candidate <= limit; candidate++) {
+    if (composite[candidate]) continue;
+    primes.push(candidate);
+    if (candidate * candidate <= limit) {
+      for (let multiple = candidate * candidate; multiple <= limit; multiple += candidate) {
+        composite[multiple] = 1;
+      }
+    }
+  }
+  return primes;
+};
+
+const SMALL_PRIME_TABLE = buildPrimeTable(100_000);
+const SMALL_PRIMES_BIGINT = SMALL_PRIME_TABLE.map(BigInt);
+
 export const cacheFactorization = (
   n: bigint | string,
   p: bigint | string,
@@ -406,15 +429,19 @@ const splitSingleComposite = (
     }
   }
 
-  // 4. Fermat close-primes check
+  // 4. Fermat close-primes check. Keep the synchronous work proportional to
+  // input size: beyond 64 bits, thousands of BigInt square-root calls rarely
+  // help balanced semiprimes and can freeze the UI before workers start.
   const root = bigIntSqrt(cur);
   if (root * root === cur) {
     return { factor: root, method: 'مربع كامل متطابق √N' };
   }
+  const curBits = cur.toString(2).length;
   let a = root + 1n;
   const nMod64 = Number(cur & 63n);
   let a64 = Number(a & 63n);
-  const fermatBudget = Math.min(maxSteps, 60000);
+  const fermatSizeBudget = curBits <= 64 ? 60000 : curBits <= 88 ? 12000 : curBits <= 128 ? 1500 : 256;
+  const fermatBudget = Math.min(maxSteps, fermatSizeBudget);
   for (let i = 0; i < fermatBudget; i++) {
     if (QR64[(a64 * a64 - nMod64) & 63]) {
       const diff = a * a - cur;
@@ -430,12 +457,20 @@ const splitSingleComposite = (
     a64 = (a64 + 1) & 63;
   }
 
-  // 5. Hart's 4kN resonance check
-  const hartMultipliers = [1n, 3n, 5n, 7n, 11n, 13n, 15n, 17n, 19n, 21n, 23n, 29n, 31n, 35n, 37n];
+  // 5. Hart's 4kN resonance check. This is useful for small inputs but its
+  // repeated BigInt square roots become disproportionately expensive at scale.
+  const hartMultipliers = curBits <= 64
+    ? [1n, 3n, 5n, 7n, 11n, 13n, 15n, 17n, 19n, 21n, 23n, 29n, 31n, 35n, 37n]
+    : curBits <= 88
+      ? [1n, 3n, 5n, 7n, 11n]
+      : curBits <= 104
+        ? [1n, 3n]
+        : [];
+  const hartWindow = curBits <= 64 ? 2500n : curBits <= 88 ? 384n : 128n;
   for (const k of hartMultipliers) {
     const fourKN = 4n * k * cur;
     const s = bigIntSqrt(fourKN) + 1n;
-    for (let j = 0n; j < 2500n; j++) {
+    for (let j = 0n; j < hartWindow; j++) {
       const t = s + j;
       const R = t * t - fourKN;
       if (R > 0n) {
@@ -450,17 +485,11 @@ const splitSingleComposite = (
     }
   }
 
-  // 6. Pollard's p - 1 scan (B1 = 12000)
+  // 6. Pollard's p - 1 scan (B1 = 12000), reusing the sieve instead of
+  // independently testing every candidate for primality on every input.
   let p1Base = 2n;
-  for (let p = 2; p <= 12000; p++) {
-    let isP = true;
-    for (let d = 2; d * d <= p; d++) {
-      if (p % d === 0) {
-        isP = false;
-        break;
-      }
-    }
-    if (!isP) continue;
+  for (const p of SMALL_PRIME_TABLE) {
+    if (p > 12000) break;
     let pwr = p;
     while (pwr * p <= 12000) pwr *= p;
     p1Base = modPow(p1Base, BigInt(pwr), cur);
@@ -471,7 +500,6 @@ const splitSingleComposite = (
   }
 
   // 7. Pollard-Brent Rho with cyclic batching (safe synchronous cap <= 88 bits)
-  const curBits = cur.toString(2).length;
   if (curBits <= 88) {
     const maxSeeds = curBits <= 80 ? 8n : 4n;
     const maxRhoSteps = curBits <= 76 ? 320000 : curBits <= 80 ? 220000 : 90000;
@@ -578,10 +606,12 @@ export const extractFactorsAnyN = (
       continue;
     }
 
-    // Small prime trial division up to 100,000
+    // Small-prime trial division up to 100,000. Iterate only the cached
+    // primes (rather than every odd integer), cutting BigInt modulo operations
+    // by about 80% while preserving the same coverage.
     let trialHit = false;
-    for (let d = 3; d <= 100000; d += 2) {
-      const bd = BigInt(d);
+    for (const bd of SMALL_PRIMES_BIGINT) {
+      if (bd === 2n) continue; // powers of two were peeled above
       if (bd * bd > cur) break;
       if (cur % bd === 0n) {
         let count = 0;
