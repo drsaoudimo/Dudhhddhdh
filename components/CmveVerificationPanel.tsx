@@ -188,8 +188,8 @@ export const CmveVerificationPanel: React.FC<CmveVerificationPanelProps> = ({
             </div>
             <div className="text-xs text-[#57534E] leading-relaxed">
               {isRTL
-                ? 'حذف Markowitz المتناثر + الإزالة المنقولة popcnt للنوى ≤ 8000 صف، وBlock Wiedemann Krylov للنوى الأكبر مع مقارنة قياس مزدوجة.'
-                : 'Élimination Markowitz + popcnt transposé (≤8000 lignes) et Block Wiedemann Krylov au-delà avec comparaison directe.'}
+                ? 'حذف Markowitz المتناثر، ثم اختيار الحذف الكثيف أو Block Wiedemann وفق تقدير كلفة النواة لتجنب التوسع التكعيبي.'
+                : 'Markowitz sparse reduction, then dense elimination or Block Wiedemann is selected by estimated core cost to avoid cubic blow-up.'}
             </div>
           </div>
           <div className="bg-[#FBF9F5] p-4 rounded-lg border border-[#E2DDD2] space-y-1.5">

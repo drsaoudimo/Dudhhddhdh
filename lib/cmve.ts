@@ -203,8 +203,8 @@ export const CHRONOS_CLAIM_REGISTRY: CmveClaimRegistryItem[] = [
     componentNameEn: 'GF(2) Solver: Markowitz Transposed popcnt vs Block Wiedemann',
     layer: 'layer-2-gf2',
     tier: 'EMPIRICAL_BENCHMARK',
-    statusAr: 'موثق بقياس زمني مزدوج فعلي؛ الحذف الكثيف أسرع للنواة ≤8000 صف وBlock Wiedemann للنوى الأضخم',
-    statusEn: 'Empirically benchmarked on shared matrices; dense popcnt wins <=8000 core rows, BW scales above',
+    statusAr: 'قياس تجريبي؛ يختار المحرك الحذف الكثيف أو Block Wiedemann حسب تقدير كلفة النواة',
+    statusEn: 'Empirical benchmark; dense elimination or Block Wiedemann is selected by estimated core cost',
     mathematicalScope: 'Linear algebra over F_2 with Montgomery-REDC square root extraction'
   },
   {
@@ -647,7 +647,7 @@ export const runCmveBenchmarkAudit = (): CmveStage3BenchmarkResult => {
       blockWiedemannDepsTested: bwRes.dependenciesTested,
       blockWiedemannFactorFound: Boolean(bwRes.factor),
       auditNoteAr:
-        'يعتمد المحرك على Markowitz + الحذف المنقول popcnt عندما تكون صفوف النواة ≤ 8000 لسرعته الفائقة، ويتحول تلقائياً إلى Block Wiedemann (Krylov + Berlekamp-Massey) للنواة الضخمة.'
+        'يقلص Markowitz النواة أولاً؛ ثم يختار المحرك الحذف الكثيف عندما يبقى تقدير العمل ضمن الميزانية، وإلا يستخدم Block Wiedemann (Krylov + Berlekamp-Massey). هذا تحسين أداء وليس ضماناً لإيجاد عامل.'
     },
     redcBenchmark,
     zetaTruncationAudit: {

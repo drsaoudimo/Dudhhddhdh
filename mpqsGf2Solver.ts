@@ -1183,14 +1183,18 @@ export const solveBlockWiedemann = (
   factorBasePrimes: number[],
   relations: SmoothRelation[],
   sharedMontCtx?: MontgomeryRedcCtx | null,
-  options?: { maxElimRowsOverride?: number }
+  options?: { maxElimRowsOverride?: number; seed?: number }
 ): SparseSolveResult => {
   const numColsBase = factorBasePrimes.length;
   const nBits = N.toString(2).length;
-  const isUltraLarge = nBits > 1000;
-  const scaleFactor = isUltraLarge ? Math.min(4.0, 1.0 + Number((BigInt(nBits) - 1000n) / 250n) * 0.35) : 1.0;
-  const blockSize = isUltraLarge ? Math.min(16, Math.max(2, Math.floor(nBits / 384))) : 2;
-  const defaultMaxElim = isUltraLarge ? Math.min(16384, Math.max(8000, Math.round(8000 * scaleFactor))) : 8000;
+  const defaultWiedemannSeed = Number((N ^ (N >> 32n) ^ (N >> 64n) ^ BigInt(relations.length)) & 0xffffffffn) >>> 0;
+  const isUltraLarge = nBits > 768;
+  const scaleFactor = 1.0;
+  // This implementation's Wiedemann operator packs 32 scalar lanes per word.
+  const blockSize = 32;
+  // Avoid cubic-ish dense elimination for large relation cores. The original
+  // 8k–16k cutoff could allocate large transposed matrices and monopolize a worker.
+  const defaultMaxElim = nBits > 768 ? 512 : nBits > 512 ? 768 : 1024;
   const maxElimRows = options?.maxElimRowsOverride !== undefined ? options.maxElimRowsOverride : defaultMaxElim;
   const dynScalingObj = isUltraLarge ? { nBits, scaleFactor, blockSize, scaledRows: 0, scaledCols: 0 } : undefined;
 
@@ -1253,6 +1257,36 @@ export const solveBlockWiedemann = (
   const rowAlive = new Uint8Array(relations.length).fill(1);
   const colAdj: number[][] = Array.from({ length: totalCols }, () => []);
   const colDeg = new Int32Array(totalCols);
+  const adjSeenAt = new Int32Array(relations.length);
+  let adjScanStamp = 1;
+
+  // Enforce the sorted, unique parity-list invariant used by every symmetric
+  // difference. Worker payloads normally already satisfy it, but validating
+  // here prevents duplicate/out-of-order columns from corrupting degrees.
+  const normalizeParityCols = (cols: number[]): number[] => {
+    cols.sort((a, b) => a - b);
+    const normalized: number[] = [];
+    for (let i = 0; i < cols.length;) {
+      const value = cols[i];
+      let j = i + 1;
+      while (j < cols.length && cols[j] === value) j++;
+      if (value >= 0 && value < totalCols && ((j - i) & 1) === 1) normalized.push(value);
+      i = j;
+    }
+    return normalized;
+  };
+  const hasSortedCol = (cols: number[], target: number): boolean => {
+    let lo = 0;
+    let hi = cols.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const value = cols[mid];
+      if (value === target) return true;
+      if (value < target) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return false;
+  };
 
   for (let idx = 0; idx < relations.length; idx++) {
     const r = relations[idx];
@@ -1273,6 +1307,7 @@ export const solveBlockWiedemann = (
     } else {
       cols = r.signNeg ? [0] : [];
     }
+    cols = normalizeParityCols(cols);
     rowColsList[idx] = cols;
     rowHistList[idx] = [idx];
     for (let j = 0; j < cols.length; j++) {
@@ -1361,19 +1396,31 @@ export const solveBlockWiedemann = (
 
     const adj = colAdj[targetCol];
     let found = 0;
+    let write = 0;
+    let stamp = adjScanStamp++;
+    if (adjScanStamp >= 0x7fffffff) {
+      adjSeenAt.fill(0);
+      adjScanStamp = 2;
+      stamp = 1;
+    }
+    // Adjacency lists retain references to rows that later lose this column.
+    // Prune those stale entries and duplicate row IDs before treating degree as
+    // authoritative; otherwise a live row can be selected as a false pivot.
     for (let i = 0; i < adj.length; i++) {
       const rIdx = adj[i];
-      if (!rowAlive[rIdx]) continue;
-      let dup = false;
-      for (let k = 0; k < found; k++) {
-        if (colRowsBuf[k] === rIdx) { dup = true; break; }
-      }
-      if (!dup) {
-        colRowsBuf[found++] = rIdx;
-        if (found === targetDeg) break;
-      }
+      if (!rowAlive[rIdx] || !hasSortedCol(rowColsList[rIdx], targetCol)) continue;
+      if (adjSeenAt[rIdx] === stamp) continue;
+      adjSeenAt[rIdx] = stamp;
+      adj[write++] = rIdx;
+      if (found < MAX_SGE_DEG) colRowsBuf[found] = rIdx;
+      found++;
     }
-    if (found !== targetDeg) continue;
+    adj.length = write;
+    if (colDeg[targetCol] !== found) {
+      colDeg[targetCol] = found;
+      enqueueDeg(targetCol);
+    }
+    if (found !== targetDeg || found > MAX_SGE_DEG) continue;
 
     if (targetDeg === 1) {
       killRow(colRowsBuf[0]);
@@ -1517,8 +1564,15 @@ export const solveBlockWiedemann = (
   const depTouched: number[] = [];
   const depSubset: number[] = [];
 
-  // Transposed Forward Elimination + SWAR popcnt Back-Substitution over GF(2) (eliminates histFlat, halves RAM & XORs)
-  if (mCore <= maxElimRows) {
+  // Dense bit-packed elimination is effective only for modest cores. Estimate
+  // word-level XOR work (quadratic in columns and linear in relation words) as
+  // a second guard so an override cannot accidentally trigger an 8k³ operation.
+  const denseWordWorkEstimate = kCore * kCore * Math.ceil(mCore / 32);
+  const denseWordWorkLimit = isUltraLarge ? 18_000_000 : 48_000_000;
+
+  // Transposed Forward Elimination + SWAR popcnt Back-Substitution over GF(2).
+  // Larger cores go to the sparse Wiedemann path instead of blocking the worker.
+  if (mCore <= maxElimRows && denseWordWorkEstimate <= denseWordWorkLimit) {
     const tLinearStart = nowPerf();
     const W = (mCore + 31) >>> 5;
     const matT = new Uint32Array(kCore * W);
@@ -1661,7 +1715,8 @@ export const solveBlockWiedemann = (
   const tKrylovStart = nowPerf();
   const sparseColsA: number[][] = activeRows.map(row => row.cols);
   const xorshift32 = (() => {
-    let seed = 0x9e3779b9;
+    let seed = (options?.seed ?? defaultWiedemannSeed) >>> 0;
+    if (seed === 0) seed = 0x9e3779b9;
     return () => {
       seed ^= seed << 13;
       seed ^= seed >>> 17;

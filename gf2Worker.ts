@@ -82,7 +82,7 @@ self.onmessage = (e: MessageEvent<Gf2WorkerInMsg>) => {
         totalCols: fbPrimes.length + 1
       });
 
-      const bwRes = solveBlockWiedemann(activeN, activeFbPrimes, allFulls, pool.getRedcCtx());
+      const bwRes = solveBlockWiedemann(activeN, activeFbPrimes, allFulls, pool.getRedcCtx(), { seed: solveId });
       const timings = {
         bfsBuildMs: Number(bfsMs.toFixed(2)),
         markowitzMs: Number((bwRes.stageTimings?.markowitzMs ?? 0).toFixed(2)),
